@@ -600,11 +600,11 @@ struct StatsHUD: View {
         v.map { String(format: "%.1f", $0) } ?? "–"
     }
 
-    /// "3024×1964 · HEVC", and how it travels when that isn't the local network: on a line of its
-    /// own when it doesn't fit beside it (relayed).
+    /// "3024×1964 · HEVC", and how it travels when that isn't the local network (the internet, or
+    /// a cable between the two Macs): on a line of its own when it doesn't fit beside it (relayed).
     private var streamLabel: some View {
         let stream = "\(String(info.width))×\(String(info.height)) · \(info.codec.uppercased())"
-        let route = info.internet ? (info.relayed ? "Internet · relayed" : "Internet") : nil
+        let route = info.internet ? (info.relayed ? "Internet · relayed" : "Internet") : (info.cable ? "Cable" : nil)
         return ViewThatFits(in: .horizontal) {
             label(route.map { "\(stream) · \($0)" } ?? stream)
             VStack(alignment: .trailing, spacing: 2) {

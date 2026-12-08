@@ -747,6 +747,19 @@ async fn serve(incoming: Incoming, ctx: Arc<HostCtx>, handshake: Handshake, inte
         rendezvous_server,
         rendezvous_id,
     });
+    // Where this Mac is on its own networks, a cable included, whether or not internet access is
+    // on: a viewer joined to it by a cable moves the session there. Again whenever that changes
+    // (a cable plugged in). Not to a viewer on the internet.
+    let local_port = ctx.internet.port();
+    let mut announced_local = None;
+    let mut announce_local = |out: &mpsc::Sender<HostMsg>| {
+        let addresses: Vec<String> = crate::local_addresses().into_iter().map(|ip| format!("{ip}:{local_port}")).collect();
+        if !internet && announced_local.as_ref() != Some(&addresses) {
+            announced_local = Some(addresses.clone());
+            let _ = out.try_send(HostMsg::LocalAddresses { addresses });
+        }
+    };
+    announce_local(&out);
 
     // While controlled, notice within a second if the Accessibility permission is withdrawn.
     let mut permission_check = tokio::time::interval(PERMISSION_CHECK);
@@ -774,9 +787,12 @@ async fn serve(incoming: Incoming, ctx: Arc<HostCtx>, handshake: Handshake, inte
                 }
                 if conn.remote_address() != listed_at {
                     listed_at = conn.remote_address();
-                    tracing::info!(addr = %listed_at, relayed = ctx.internet.is_relayed(listed_at), "the viewer moved");
+                    let cable = !internet && crate::on_cable(listed_at.ip());
+                    tracing::info!(addr = %listed_at, relayed = ctx.internet.is_relayed(listed_at), cable, "the viewer moved");
+                    screen.streamer.video_out.set_cable(cable);
                     ctx.changed();
                 }
+                announce_local(&out);
                 continue;
             }
         };
@@ -1133,7 +1149,8 @@ pub(crate) enum SessionEvt {
     CaptureStopped(u64),
 }
 
-struct AbortOnDrop(tokio::task::JoinHandle<()>);
+/// A task that ends when this is dropped.
+pub(crate) struct AbortOnDrop(pub(crate) tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
@@ -1963,7 +1980,21 @@ struct VideoOut {
     no_full_frame: AtomicBool,
     /// Over the internet: what the connection carries (None on the local network).
     wan: Option<WanLimits>,
+    /// On the local network, the running stream's bitrate as [`bitrate_for`] has it.
+    lan_bps: AtomicU32,
+    /// The viewer is joined to this Mac by a cable (see [`crate::on_cable`]): streams get
+    /// [`CABLE_GAIN`] times their LAN bitrate. And whether that changed since the encode thread
+    /// last looked.
+    cable: AtomicBool,
+    cable_changed: AtomicBool,
 }
+
+/// Over a cable (Thunderbolt Bridge, 10 Gbit/s and more) a stream gets this many times its LAN
+/// bitrate: sharper text, and the full 120 fps worth. A whole frame there still takes well under
+/// a millisecond to send ...
+const CABLE_GAIN: f64 = 2.5;
+/// ... up to this.
+const CABLE_MAX_BPS: f64 = 500e6;
 
 /// The limits an internet connection's video keeps to, set by its rate controller every
 /// [`rate::TICK`] (see [`follow_the_connection`]) and read by the encode thread.
@@ -2001,6 +2032,7 @@ impl VideoOut {
     fn with_pace(conn: Connection, pace: Option<Pace>) -> Self {
         let packetizers = (0..MAX_TILES).map(|i| Mutex::new(Packetizer::for_tile(i as u8))).collect();
         let internet = pace.is_some();
+        let cable = !internet && crate::on_cable(conn.remote_address().ip());
         let wan = pace.map(|pace| WanLimits {
             ceiling_bps: AtomicU32::new(rate::START_BPS),
             changed: AtomicBool::new(false),
@@ -2021,14 +2053,35 @@ impl VideoOut {
             notices: Mutex::default(),
             no_full_frame: AtomicBool::new(internet),
             wan,
+            lan_bps: AtomicU32::new(0),
+            cable: AtomicBool::new(cable),
+            cable_changed: AtomicBool::new(false),
         }
+    }
+
+    /// The viewer is joined to this Mac by a cable now (`on`), or no longer: a session moves
+    /// there once it's plugged in, and back onto the network when it's pulled. (Not over the
+    /// internet.)
+    fn set_cable(&self, on: bool) {
+        if self.wan.is_none() && self.cable.swap(on, Ordering::AcqRel) != on {
+            tracing::info!(cable = on, "the viewer's path changed: the stream's bitrate follows");
+            self.cable_changed.store(true, Ordering::Release);
+        }
+    }
+
+    /// What a stream of LAN bitrate `lan_bps` uses on the local network now.
+    fn lan_bitrate(&self, lan_bps: u32) -> u32 {
+        if self.cable.load(Ordering::Acquire) { (f64::from(lan_bps) * CABLE_GAIN).min(CABLE_MAX_BPS).max(f64::from(lan_bps)) as u32 } else { lan_bps }
     }
 
     /// The bitrate a new stream of LAN bitrate `lan_bps` starts at: over the internet, no more
     /// than the connection carries.
     fn start_bitrate(&self, lan_bps: u32) -> u32 {
         match &self.wan {
-            None => lan_bps,
+            None => {
+                self.lan_bps.store(lan_bps, Ordering::Release);
+                self.lan_bitrate(lan_bps)
+            }
             Some(wan) => {
                 wan.cap_bps.store(lan_bps, Ordering::Release);
                 self.wan_cap().min(wan.ceiling_bps.load(Ordering::Acquire))
@@ -2044,10 +2097,13 @@ impl VideoOut {
         if wan.relayed.load(Ordering::Acquire) { cap.min(rate::RELAYED_MAX_BPS) } else { cap }
     }
 
-    /// The stream's new bitrate, if the ceiling changed since the last call (never on the local
-    /// network).
+    /// The stream's new bitrate, if the ceiling changed since the last call (on the local
+    /// network: if the viewer got onto a cable, or off it).
     fn take_ceiling(&self) -> Option<u32> {
-        let wan = self.wan.as_ref()?;
+        let Some(wan) = self.wan.as_ref() else {
+            let lan_bps = self.lan_bps.load(Ordering::Acquire);
+            return (self.cable_changed.swap(false, Ordering::AcqRel) && lan_bps > 0).then(|| self.lan_bitrate(lan_bps));
+        };
         wan.changed.swap(false, Ordering::AcqRel).then(|| wan.ceiling_bps.load(Ordering::Acquire).min(self.wan_cap()))
     }
 
@@ -3013,7 +3069,8 @@ impl Pipeline {
             return outcome;
         }
 
-        // Over the internet, the stream's bitrate follows the connection.
+        // Over the internet, the stream's bitrate follows the connection; on the local network,
+        // a cable.
         if let Some(bps) = video.take_ceiling() {
             self.motion.set_stream_bps(bps, now);
         }

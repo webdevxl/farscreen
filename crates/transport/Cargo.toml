@@ -17,7 +17,9 @@ rcgen.workspace = true
 serde.workspace = true
 postcard.workspace = true
 ring = "0.17"
-socket2 = "0.6"
+# "all": binding a socket to one network interface (IP_BOUND_IF), for a cable between two Macs.
+socket2 = { version = "0.6", features = ["all"] }
+libc = "0.2"
 spake2 = "0.4"
 # Faster sendmsg_x/recvmsg_x batching on macOS (falls back safely if unavailable).
 quinn-udp = { version = "0.5", features = ["fast-apple-datapath"] }

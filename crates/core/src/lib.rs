@@ -1065,6 +1065,36 @@ pub(crate) fn on_this_network(ip: IpAddr) -> bool {
     })
 }
 
+/// Whether `ip` is another Mac joined to this one by a cable: inside the subnet of this Mac's
+/// Thunderbolt Bridge, self-assigned (169.254.0.0/16) or set by hand. macOS names that bridge
+/// `bridge0`, and the bridges Internet Sharing and virtual machines make `bridge100` and up.
+/// (IPv6 link-local addresses aren't told apart: every link has the same subnet.)
+pub(crate) fn on_cable(ip: IpAddr) -> bool {
+    cable_interface(ip).is_some()
+}
+
+/// The Thunderbolt Bridge `ip` is reached by ("bridge0"), if it is on one (see [`on_cable`]).
+pub(crate) fn cable_interface(ip: IpAddr) -> Option<String> {
+    let IpAddr::V4(ip) = ip.to_canonical() else { return None };
+    if ip.is_loopback() || ip.is_unspecified() {
+        return None;
+    }
+    let interfaces = if_addrs::get_if_addrs().unwrap_or_default();
+    let bridge = interfaces.iter().filter(|i| is_thunderbolt_bridge(&i.name)).find(|i| match &i.addr {
+        if_addrs::IfAddr::V4(a) => {
+            let mask = u32::from(a.netmask);
+            a.ip != ip && a.prefixlen > 0 && u32::from(a.ip) & mask == u32::from(ip) & mask
+        }
+        _ => false,
+    })?;
+    Some(bridge.name.clone())
+}
+
+/// Whether network interface `name` is a Thunderbolt Bridge (see [`on_cable`]).
+fn is_thunderbolt_bridge(name: &str) -> bool {
+    name.strip_prefix("bridge").and_then(|n| n.parse::<u32>().ok()).is_some_and(|n| n < 100)
+}
+
 /// Private IPv4 addresses of this Mac, i.e. what to type on the other machine.
 pub(crate) fn local_addresses() -> Vec<String> {
     let mut addrs: Vec<String> = if_addrs::get_if_addrs()
@@ -1119,6 +1149,15 @@ mod tests {
             assert!(on_this_network(neighbour.into()), "{neighbour} next to {} on {}", a.ip, i.name);
             assert!(!on_this_network(a.ip.into()), "{} is this Mac", a.ip);
         }
+    }
+
+    #[test]
+    fn only_bridge0_to_bridge99_are_thunderbolt_bridges() {
+        assert!(is_thunderbolt_bridge("bridge0") && is_thunderbolt_bridge("bridge1"));
+        assert!(!is_thunderbolt_bridge("bridge100"), "Internet Sharing");
+        assert!(!is_thunderbolt_bridge("en0") && !is_thunderbolt_bridge("bridge") && !is_thunderbolt_bridge("bridgex"));
+        assert!(!on_cable("127.0.0.1".parse().unwrap()) && !on_cable("203.0.113.7".parse().unwrap()));
+        assert!(!on_cable("fe80::1".parse().unwrap()));
     }
 
     #[test]

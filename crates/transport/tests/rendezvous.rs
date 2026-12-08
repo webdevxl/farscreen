@@ -329,6 +329,55 @@ async fn a_relayed_connection_moves_straight_to_the_host() {
     agent.abort();
 }
 
+/// A session on the local network moves onto another path to the same host (a cable plugged in
+/// between the two Macs) and back when that's gone. Connected over loopback, this Mac's own
+/// address on its network stands in for the host's on the cable.
+#[tokio::test]
+async fn a_local_connection_moves_onto_another_path_and_back() {
+    // Where this Mac sends from toward the outside (nothing is sent): none without a network.
+    let probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    let Some(own) = probe.connect("192.0.2.1:9").ok().and_then(|_| probe.local_addr().ok()).map(|a| a.ip()).filter(|ip| !ip.is_unspecified())
+    else {
+        eprintln!("skipped: this Mac has no network address");
+        return;
+    };
+    let viewer_id = DeviceIdentity::load_or_create(&temp_dir("cable-viewer")).unwrap();
+    let host_id = DeviceIdentity::load_or_create(&temp_dir("cable-host")).unwrap();
+    let viewer = Network::bind(V4.parse().unwrap(), &viewer_id).unwrap();
+    let host = Network::bind(DUAL_STACK.parse().unwrap(), &host_id).unwrap();
+    let port = host.endpoint.local_addr().unwrap().port();
+    let accepting = {
+        let host = host.clone();
+        tokio::spawn(async move { host.endpoint.accept().await.unwrap().await.unwrap() })
+    };
+    let wifi = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let conn = timeout(WAIT, viewer.endpoint.connect(wifi, "lankvm").unwrap()).await.expect("connected in time").unwrap();
+    let host_conn = timeout(WAIT, accepting).await.expect("accepted in time").unwrap();
+    assert_eq!(peer_fingerprint(&conn), Some(host_id.fingerprint));
+    exchange(&conn, &host_conn, 1).await;
+    let before = host_conn.remote_address();
+
+    let cable = SocketAddr::new(own, port);
+    let path = viewer.go_direct(wifi, cable).unwrap();
+    exchange(&conn, &host_conn, 2).await;
+    exchange(&conn, &host_conn, 3).await;
+    assert!(path.heard() > 0);
+    assert_eq!(conn.remote_address(), wifi, "the viewer's quinn still knows the host where it connected");
+    assert_eq!(host_conn.remote_address().ip().to_canonical(), own, "the host followed the viewer");
+
+    // The cable pulled: back the way it came, the host following the viewer's keep-alives.
+    drop(path);
+    timeout(WAIT, async {
+        while host_conn.remote_address() != before {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("back on the first path in time");
+    exchange(&conn, &host_conn, 4).await;
+    assert!(viewer.go_direct(wifi, wifi).is_err(), "nowhere new to go");
+}
+
 #[tokio::test]
 async fn strangers_and_unknown_hosts_get_no_introduction() {
     let server = TestServer::start().await.unwrap();

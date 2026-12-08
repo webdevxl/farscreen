@@ -730,17 +730,22 @@ fn initial_has_token(rest: &[u8]) -> Option<bool> {
 pub(crate) struct GatedSocket {
     inner: Arc<dyn AsyncUdpSocket>,
     gate: Arc<Gate>,
-    /// Relayed connections that go straight to their peer instead (see [`DirectPath`]).
+    /// Connections that reach their peer another way (see [`DirectPath`]): relayed ones straight,
+    /// local ones over a cable.
     directs: RwLock<Vec<Arc<Direct>>>,
+    /// Whether `directs` holds one for an address that isn't a relay session's: only then does
+    /// every datagram sent look there.
+    local_directs: AtomicBool,
     /// The task receiving for quinn, woken when a direct path starts: from then on it must poll
     /// that path's socket too.
     receiving: Mutex<Option<Waker>>,
 }
 
-/// A relayed connection going straight to its peer.
+/// A connection reaching its peer another way: a relayed one straight, a local one over a cable.
 #[derive(Debug)]
 struct Direct {
-    /// The relay session's address: the connection's peer as quinn knows it.
+    /// The connection's peer as quinn knows it: a relay session's address, or where the peer was
+    /// reached on the local network.
     relay: SocketAddr,
     /// Where the peer is, reached from a socket of this path's own.
     peer: SocketAddr,
@@ -765,7 +770,7 @@ impl Direct {
         }
     }
 
-    /// Hands quinn what came from the peer, as from the relay session; drops anything else.
+    /// Hands quinn what came from the peer, as from where quinn knows it; drops anything else.
     fn received(&self, meta: &mut RecvMeta) {
         if canonical(meta.addr) == self.peer {
             meta.addr = self.relay;
@@ -776,8 +781,8 @@ impl Direct {
     }
 }
 
-/// A relayed connection going straight to its peer, from [`Network::go_direct`](crate::endpoint::Network::go_direct),
-/// until this is dropped: then it goes through the relay again (if the session still runs).
+/// A connection reaching its peer another way, from [`Network::go_direct`](crate::endpoint::Network::go_direct),
+/// until this is dropped: then it goes the way it went before (if the session still runs).
 #[derive(Debug)]
 pub struct DirectPath {
     socket: Arc<GatedSocket>,
@@ -798,24 +803,28 @@ impl DirectPath {
 
 impl Drop for DirectPath {
     fn drop(&mut self) {
-        self.socket.directs.write().unwrap().retain(|d| !Arc::ptr_eq(d, &self.direct));
+        let mut directs = self.socket.directs.write().unwrap();
+        directs.retain(|d| !Arc::ptr_eq(d, &self.direct));
+        self.socket.local_directs.store(directs.iter().any(|d| relay_ip(d.relay).is_none()), Relaxed);
     }
 }
 
 impl GatedSocket {
     pub(crate) fn new(inner: Arc<dyn AsyncUdpSocket>, gate: Arc<Gate>) -> Self {
         gate.socket_v6.store(inner.local_addr().is_ok_and(|addr| addr.is_ipv6()), Relaxed);
-        Self { inner, gate, directs: RwLock::default(), receiving: Mutex::default() }
+        Self { inner, gate, directs: RwLock::default(), local_directs: AtomicBool::new(false), receiving: Mutex::default() }
     }
 
-    /// Sends what quinn sends to relay session address `relay` to `peer` from `socket` instead,
-    /// and hands quinn what comes from `peer` there as from `relay` (see [`DirectPath`]).
+    /// Sends what quinn sends to `relay` (a relay session's address, or the peer's on the local
+    /// network) to `peer` from `socket` instead, and hands quinn what comes from `peer` there as
+    /// from `relay` (see [`DirectPath`]).
     pub(crate) fn go_direct(self: &Arc<Self>, relay: SocketAddr, peer: SocketAddr, socket: Arc<dyn AsyncUdpSocket>) -> DirectPath {
         let direct = Arc::new(Direct { relay, peer: canonical(peer), socket, heard: AtomicU64::new(0) });
         {
             let mut directs = self.directs.write().unwrap();
             directs.retain(|d| d.relay != relay);
             directs.push(direct.clone());
+            self.local_directs.store(directs.iter().any(|d| relay_ip(d.relay).is_none()), Relaxed);
         }
         if let Some(waker) = self.receiving.lock().unwrap().take() {
             waker.wake();
@@ -874,7 +883,7 @@ impl AsyncUdpSocket for GatedSocket {
     }
 
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
-        if relay_ip(transmit.destination).is_some()
+        if (relay_ip(transmit.destination).is_some() || self.local_directs.load(Relaxed))
             && let Some(direct) = self.direct(transmit.destination)
         {
             return direct.send(transmit);

@@ -19,6 +19,8 @@ use tokio::sync::{mpsc, watch};
 use transport::endpoint::{Network, peer_fingerprint};
 use transport::framing::{read_msg, write_msg};
 use transport::gate::DirectPath;
+
+use crate::host::AbortOnDrop;
 use transport::identity::Fingerprint;
 use transport::knock::AccessKey;
 use transport::rendezvous::RendezvousId;
@@ -98,6 +100,8 @@ pub struct SessionInfo {
     /// Its traffic goes through a LanKVM server's relay: the routers wouldn't let a direct path
     /// through.
     pub relayed: bool,
+    /// It goes over a cable between the two Macs (Thunderbolt Bridge).
+    pub cable: bool,
     /// The host's fingerprint, for recent hosts.
     #[serde(skip)]
     pub(crate) host_fingerprint: Fingerprint,
@@ -199,6 +203,8 @@ pub struct Shared {
     video_idle: Mutex<Option<(u32, u64)>>,
     /// What the host last said about this Mac's microphone.
     microphone: watch::Sender<Option<MicrophoneState>>,
+    /// Where the host says it is on its own networks ([`HostMsg::LocalAddresses`]).
+    host_addresses: Mutex<Vec<String>>,
 }
 
 /// A `Display` event to send once a frame of `size` is decoded.
@@ -536,6 +542,7 @@ async fn run(network: Network, target: &str, mut ctx: RunCtx) -> Result<()> {
                     display_unavailable: String::new(),
                     internet,
                     relayed: network.gate.is_relayed(addr),
+                    cable: crate::on_cable(addr.ip()),
                     host_fingerprint: host_fp,
                 };
             }
@@ -602,6 +609,10 @@ async fn run(network: Network, target: &str, mut ctx: RunCtx) -> Result<()> {
     let shortcut = (relay.is_some() && via != Via::Internet).then(|| {
         tokio::spawn(take_the_shortcut(network.clone(), conn.clone(), trust.clone(), host_fp, shared.clone(), events.clone()))
     });
+    // On the local network, though a cable between the two Macs may be faster: the host says
+    // where it is there, and again once a cable is plugged in.
+    let _cable = (!internet && !same_machine && relay.is_none())
+        .then(|| AbortOnDrop(tokio::spawn(take_the_cable(network.clone(), conn.clone(), shared.clone(), events.clone()))));
     let host = PairedHost { trust, fingerprint: host_fp };
     if let Some(msg) = early {
         handle_host_msg(msg, &shared, &events, &host);
@@ -819,13 +830,97 @@ async fn take_the_shortcut(network: Network, conn: Connection, trust: Arc<Trust>
     };
     let Some((path, addr)) = found else { return };
     tracing::info!(%addr, "the session left the relay: straight to the host on the local network");
-    shared.set_route(false, addr.to_string(), &events);
+    shared.set_route(false, false, addr.to_string(), &events);
     if trust.address_book.lock().unwrap().set_local(&host, &addr.to_string()) {
         events(SessionEvent::TrustChanged);
     }
     conn.closed().await;
     tokio::time::sleep(SHORTCUT_LINGER).await;
     drop(path);
+}
+
+/// How often a session on the local network looks for a cable to its host.
+const CABLE_EVERY: Duration = Duration::from_secs(1);
+/// How long the host has to answer over the cable before the session stays where it was ...
+const CABLE_ANSWER: Duration = Duration::from_millis(500);
+/// ... and then waits this long before trying that cable again.
+const CABLE_RETRY: Duration = Duration::from_secs(5);
+/// How often a session on a cable checks that it still answers, and how long it may not: the
+/// host acknowledges the viewer's keep-alives every 20 ms.
+const CABLE_CHECK: Duration = Duration::from_millis(50);
+const CABLE_SILENCE: Duration = Duration::from_millis(300);
+
+/// A session on the local network moves onto a cable between the two Macs (Thunderbolt Bridge)
+/// when there is one: no Wi-Fi in the way, and 10 Gbit/s or more. The host says where it is on
+/// the cable (over the session, so it's the host's word), and the session's packets go there
+/// from a socket bound to the bridge (see `Network::go_direct_via`); quinn carries on as before
+/// and the host follows. Once the host stops acknowledging over the cable (pulled out, or not
+/// the host at all), the session goes back the way it came, and looks for the cable again.
+/// Ends with the connection.
+async fn take_the_cable(network: Network, conn: Connection, shared: Arc<Shared>, events: SessionEvents) {
+    let first = conn.remote_address();
+    if crate::on_cable(first.ip()) {
+        return;
+    }
+    // Addresses that didn't answer over the cable, and until when they aren't tried again. Every
+    // link-local address looks like one on the cable (they share 169.254.0.0/16), and a host can
+    // have several (a display's Ethernet, say): each gets its turn.
+    let mut not_before: Vec<(SocketAddr, Instant)> = Vec::new();
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep(CABLE_EVERY) => {}
+            _ = conn.closed() => return,
+        }
+        let now = Instant::now();
+        not_before.retain(|(_, until)| now < *until);
+        let addresses = shared.host_addresses.lock().unwrap().clone();
+        let found = addresses
+            .iter()
+            .filter_map(|a| a.parse::<SocketAddr>().ok())
+            .filter(|a| !not_before.iter().any(|(at, _)| at == a))
+            .find_map(|a| Some((a, crate::cable_interface(a.ip())?)));
+        let Some((peer, interface)) = found else { continue };
+        let path = match network.go_direct_via(first, peer, Some(&interface)) {
+            Ok(path) => path,
+            Err(e) => {
+                tracing::info!(%peer, interface, "couldn't move the session onto the cable: {e:#}");
+                not_before.push((peer, Instant::now() + CABLE_RETRY));
+                continue;
+            }
+        };
+        // The host answers over the cable: packets come from it there, and acknowledgements of
+        // what went there, which only the host can make.
+        tokio::time::sleep(CABLE_ANSWER / 2).await;
+        let acks = conn.stats().frame_rx.acks;
+        tokio::time::sleep(CABLE_ANSWER / 2).await;
+        if path.heard() == 0 || conn.stats().frame_rx.acks == acks {
+            tracing::info!(%peer, interface, "the host didn't answer there over the cable: staying on the network");
+            not_before.push((peer, Instant::now() + CABLE_RETRY));
+            continue;
+        }
+        tracing::info!(%peer, interface, "the session moved onto the cable");
+        shared.set_route(false, true, peer.to_string(), &events);
+        let (mut acks, mut heard, mut last_answer) = (conn.stats().frame_rx.acks, path.heard(), Instant::now());
+        let closed = loop {
+            tokio::select! {
+                _ = tokio::time::sleep(CABLE_CHECK) => {}
+                _ = conn.closed() => break true,
+            }
+            let (now_acks, now_heard) = (conn.stats().frame_rx.acks, path.heard());
+            if now_acks != acks && now_heard != heard {
+                (acks, heard, last_answer) = (now_acks, now_heard, Instant::now());
+            } else if last_answer.elapsed() >= CABLE_SILENCE {
+                break false;
+            }
+        };
+        drop(path);
+        if closed {
+            return;
+        }
+        tracing::info!(%peer, "the cable stopped answering: the session went back onto the network");
+        shared.set_route(false, false, first.to_string(), &events);
+        not_before.push((peer, Instant::now() + CABLE_RETRY));
+    }
 }
 
 /// Looks for the host at its addresses on this Mac's network, as it announces them, a few times;
@@ -1320,9 +1415,18 @@ fn handle_host_msg(msg: HostMsg, shared: &Shared, events: &SessionEvents, host: 
                 events(SessionEvent::TrustChanged);
             }
         }
+        HostMsg::LocalAddresses { addresses } => {
+            let mut addresses = crate::internet::clean_announced(addresses);
+            addresses.truncate(MAX_HOST_ADDRESSES);
+            tracing::info!(?addresses, "host's local addresses");
+            *shared.host_addresses.lock().unwrap() = addresses;
+        }
         other => tracing::debug!("ignoring {other:?}"),
     }
 }
+
+/// A host's [`HostMsg::LocalAddresses`] beyond this many are ignored.
+const MAX_HOST_ADDRESSES: usize = 16;
 
 /// The host says what the session shows now. That is always the truth about the stream, even when
 /// it answers an older request (only the UI cares which request it answers), so it always applies.
@@ -1379,16 +1483,16 @@ impl Shared {
     /// The session's connection now goes to the host `relayed` or not, at `address`: told to the
     /// app with the display change waiting for its first frame, if there is one (it carries the
     /// whole session info, which would undo it otherwise), or now.
-    fn set_route(&self, relayed: bool, address: String, events: &SessionEvents) {
+    fn set_route(&self, relayed: bool, cable: bool, address: String, events: &SessionEvents) {
         // In the order `on_display` takes them, so an info it copied can't come after this.
         let mut pending = self.pending_display.lock().unwrap();
         let info = self.info.lock().unwrap().as_mut().map(|info| {
-            info.relayed = relayed;
+            (info.relayed, info.cable) = (relayed, cable);
             info.address = address.clone();
             info.clone()
         });
         if let Some(waiting) = pending.as_mut() {
-            (waiting.event.1.relayed, waiting.event.1.address) = (relayed, address);
+            (waiting.event.1.relayed, waiting.event.1.cable, waiting.event.1.address) = (relayed, cable, address);
         } else if let Some(info) = info {
             emit_display((0, info, DisplayReason::NONE.0, String::new()), events);
         }

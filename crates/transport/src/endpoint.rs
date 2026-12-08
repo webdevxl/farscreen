@@ -118,18 +118,30 @@ impl Network {
         config
     }
 
-    /// Moves the connection whose peer quinn knows as relay session address `relay` (one through
-    /// a rendezvous server's relay) straight to `peer`, where that peer turned out to be
-    /// reachable after all: on this Mac's local network, say. Its packets go there from a socket
-    /// of their own, and what comes back there reaches quinn as from `relay`, so the connection
+    /// Moves the connection whose peer quinn knows at `relay` to `peer`, where that peer turned
+    /// out to be reachable a better way: one through a rendezvous server's relay (`relay` a relay
+    /// session's address) straight to the peer on this Mac's local network, say, or one on the
+    /// local network onto a cable between the two Macs. Its packets go there from a socket of
+    /// their own, and what comes back there reaches quinn as from `relay`, so the connection
     /// carries on as it was; the peer, the QUIC server, follows its packets to their new address.
     /// Check that `peer` is the peer first: whoever is there gets the connection's packets. Until
-    /// the returned path is dropped.
+    /// the returned path is dropped: then the connection goes the way it went before.
     pub fn go_direct(&self, relay: SocketAddr, peer: SocketAddr) -> Result<DirectPath> {
-        anyhow::ensure!(self.gate.is_relayed(relay), "{relay} isn't a relay session's address");
+        self.go_direct_via(relay, peer, None)
+    }
+
+    /// [`Self::go_direct`], with the path's packets leaving by network `interface` ("bridge0")
+    /// whatever the routing table says: link-local addresses (169.254.0.0/16) are on every link,
+    /// and macOS sends them out its primary interface (Wi-Fi) until it learns better.
+    pub fn go_direct_via(&self, relay: SocketAddr, peer: SocketAddr, interface: Option<&str>) -> Result<DirectPath> {
         let peer = SocketAddr::new(peer.ip().to_canonical(), peer.port());
+        anyhow::ensure!(SocketAddr::new(relay.ip().to_canonical(), relay.port()) != peer, "the connection already goes to {peer}");
         let local = SocketAddr::new(if peer.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() }, 0);
-        let socket = bind_socket(local).with_context(|| format!("bind UDP {local}"))?;
+        let socket = match interface {
+            None => bind_socket(local),
+            Some(name) => bind_socket_on(local, name),
+        }
+        .with_context(|| format!("bind UDP {local}"))?;
         let socket = quinn::default_runtime().context("no async runtime")?.wrap_udp_socket(socket)?;
         Ok(self.socket.go_direct(relay, peer, socket))
     }
@@ -154,8 +166,23 @@ impl crate::dht::Wire for Network {
 }
 
 fn bind_socket(bind: SocketAddr) -> Result<std::net::UdpSocket> {
+    Ok(new_socket(bind, None)?.into())
+}
+
+/// [`bind_socket`], sending and receiving by network interface `name` only (IP_BOUND_IF).
+fn bind_socket_on(bind: SocketAddr, name: &str) -> Result<std::net::UdpSocket> {
+    let c_name = std::ffi::CString::new(name).context("interface name")?;
+    // SAFETY: a NUL-terminated string that outlives the call.
+    let index = std::num::NonZeroU32::new(unsafe { libc::if_nametoindex(c_name.as_ptr()) }).with_context(|| format!("no network interface {name}"))?;
+    Ok(new_socket(bind, Some(index))?.into())
+}
+
+fn new_socket(bind: SocketAddr, interface: Option<std::num::NonZeroU32>) -> Result<socket2::Socket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let socket = Socket::new(Domain::for_address(bind), Type::DGRAM, Some(Protocol::UDP))?;
+    if let Some(index) = interface {
+        if bind.is_ipv6() { socket.bind_device_by_index_v6(Some(index))? } else { socket.bind_device_by_index_v4(Some(index))? }
+    }
     // An IPv6 socket takes IPv4 too (IPv4-mapped), whatever the system's default.
     if bind.is_ipv6() {
         socket.set_only_v6(false)?;
@@ -164,7 +191,7 @@ fn bind_socket(bind: SocketAddr) -> Result<std::net::UdpSocket> {
     let _ = socket.set_recv_buffer_size(SOCKET_BUFFER);
     let _ = socket.set_send_buffer_size(SOCKET_BUFFER);
     socket.bind(&bind.into())?;
-    Ok(socket.into())
+    Ok(socket)
 }
 
 /// Hosts accept exactly one control stream and one input stream from each viewer (two input

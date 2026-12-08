@@ -281,6 +281,11 @@ impl HostInternet {
         *self.router.state.lock().unwrap()
     }
 
+    /// The UDP port this Mac takes connections at.
+    pub(crate) fn port(&self) -> u16 {
+        self.port
+    }
+
     /// Where paired Macs are told to reach this one over the internet; empty while internet
     /// access is off. Includes the address the LanKVM server sees: the router doesn't forward it
     /// by itself, but a viewer that knows it takes the public IP typed for it as this Mac's and

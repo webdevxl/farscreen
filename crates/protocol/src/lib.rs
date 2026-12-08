@@ -25,7 +25,7 @@
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-pub const PROTOCOL_VERSION: u32 = 10;
+pub const PROTOCOL_VERSION: u32 = 11;
 pub const DEFAULT_PORT: u16 = 47800;
 pub const ALPN: &[u8] = b"lankvm/1";
 /// Upper bound for a single control message; protects against garbage length prefixes.
@@ -131,6 +131,11 @@ pub enum HostMsg {
     /// and whenever that changes on the host's side. Also sent as the session starts, to say
     /// whether the client could share its microphone (`reason`).
     Microphone(MicrophoneState),
+    /// Where the host is on its own networks, whether or not internet access is on: its private
+    /// and link-local addresses with its port ("192.168.1.98:47800", "169.254.20.7:47800"). Sent
+    /// as a local session starts and whenever they change, so a viewer joined to it by a cable
+    /// (Thunderbolt Bridge) can move the session there. Never sent to a viewer on the internet.
+    LocalAddresses { addresses: Vec<String> },
 }
 
 /// Which of the host's displays a client watches.
@@ -1336,6 +1341,7 @@ mod tests {
                 rendezvous_id: (100..116).collect(),
             },
             HostMsg::InternetAccess { key: vec![0xff; 32], addresses: Vec::new(), rendezvous_server: String::new(), rendezvous_id: Vec::new() },
+            HostMsg::LocalAddresses { addresses: vec!["192.168.1.98:47800".into(), "169.254.20.7:47800".into()] },
         ] {
             assert_eq!(decode::<HostMsg>(&encode(&m).unwrap()).unwrap(), m);
         }

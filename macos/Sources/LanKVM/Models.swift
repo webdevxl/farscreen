@@ -464,12 +464,14 @@ struct SessionInfo: Decodable, Equatable {
     var internet = false
     /// Through the LanKVM server: the routers wouldn't let a direct path through.
     var relayed = false
+    /// Over a cable between the two Macs (Thunderbolt Bridge): no Wi-Fi in the way.
+    var cable = false
 }
 
 extension SessionInfo {
     private enum CodingKeys: String, CodingKey {
         case hostName, hostId, sameMachine, address, width, height, fps, codec, display, displayAvailable, displayUnavailable,
-             internet, relayed
+             internet, relayed, cable
     }
 
     /// Lenient about everything but the stream itself: one field this app can't read would drop
@@ -490,6 +492,7 @@ extension SessionInfo {
         displayUnavailable = c.lenient(String.self, .displayUnavailable) ?? ""
         internet = c.lenient(Bool.self, .internet) ?? false
         relayed = c.lenient(Bool.self, .relayed) ?? false
+        cable = c.lenient(Bool.self, .cable) ?? false
     }
 }
 
