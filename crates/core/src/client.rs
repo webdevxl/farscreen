@@ -611,7 +611,8 @@ async fn run(network: Network, target: &str, mut ctx: RunCtx) -> Result<()> {
     });
     // On the local network, though a cable between the two Macs may be faster: the host says
     // where it is there, and again once a cable is plugged in.
-    let _cable = (!internet && !same_machine && relay.is_none())
+    // Not when the user asked for the local network only (to compare it with the cable).
+    let _cable = (!internet && !same_machine && relay.is_none() && via != Via::Local)
         .then(|| AbortOnDrop(tokio::spawn(take_the_cable(network.clone(), conn.clone(), shared.clone(), events.clone()))));
     let host = PairedHost { trust, fingerprint: host_fp };
     if let Some(msg) = early {
@@ -1059,6 +1060,8 @@ async fn connect_to_paired(
     if !trust.hosts.lock().unwrap().contains(&host) {
         bail!("This Mac isn't paired with that Mac any more. Connect to it on the same network and enter its code to pair again.");
     }
+    // A session over the cable starts on the local network, then moves onto it.
+    let via = if via == Via::Cable { Via::Local } else { via };
     // At the start of a sentence, and within one.
     let name = host_name(trust, &host);
     let who = name.clone().unwrap_or_else(|| "That Mac".to_string());
@@ -1089,7 +1092,7 @@ async fn connect_to_paired(
     let through_dht = (only_dht || (via != Via::Local && had_internet)) && key.is_some() && dht.available() && !rendezvous.force_relay();
     if local.is_empty() && addresses.is_empty() && server.is_none() && !through_dht {
         match via {
-            Via::Local => bail!(
+            Via::Local | Via::Cable => bail!(
                 "This Mac doesn't know where {within} is on the local network yet. Type its address in Connect once (This Mac in \
                  Farscreen on {within} shows it), then try again."
             ),

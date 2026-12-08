@@ -688,6 +688,7 @@ struct SessionControl: View {
             }
             .help(compact ? stateDescription : "")
             .accessibilityElement(children: .combine)
+            if case .connected(let info) = session.phase, info.cable { cableBadge }
             primaryButton
             Rectangle().fill(.white.opacity(0.14)).frame(width: 1, height: 16)
             moreMenu
@@ -700,6 +701,22 @@ struct SessionControl: View {
         .contentShape(Capsule())
         .onGeometryChange(for: CGSize.self) { $0.size } action: { model.expandedResized(to: $0) }
         .onExitCommand { collapse() }
+    }
+
+    /// The session goes over a cable between the two Macs (Thunderbolt Bridge), not the network.
+    private var cableBadge: some View {
+        HStack(spacing: 4) {
+            Image(systemName: "cable.connector").font(.system(size: 10, weight: .semibold))
+            if !compact { Text("Cable").font(.system(size: 11, weight: .semibold)) }
+        }
+        .foregroundStyle(Color.lkAccent)
+        .padding(.horizontal, 7)
+        .frame(height: 20)
+        .background(Capsule().fill(Color.lkAccent.opacity(0.18)))
+        .fixedSize()
+        .help("Connected over a Thunderbolt cable: no Wi-Fi in the way")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Connected over a cable")
     }
 
     /// Narrow windows: icons only (their tooltips say the rest).

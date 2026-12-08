@@ -402,6 +402,41 @@ impl Core {
         rendezvous.set_host_server(&rendezvous_server);
         rendezvous.set_host_enabled(internet.enabled());
         rt.spawn(host::run(network.clone(), host.clone()));
+        // The app shows when a cable joins this Mac to another, and which Mac that is: say so
+        // when that changes.
+        {
+            let host = Arc::downgrade(&host);
+            let network = network.clone();
+            rt.spawn(async move {
+                let mut linked = false;
+                let mut last_look: Option<std::time::Instant> = None;
+                loop {
+                    let Some(host) = host.upgrade() else { return };
+                    let now_linked = cable_linked();
+                    let mut changed = now_linked != linked;
+                    if changed {
+                        linked = now_linked;
+                        last_look = None;
+                        tracing::info!(linked, "Thunderbolt cable to another Mac");
+                    }
+                    if !linked {
+                        changed |= CABLE_PEER.lock().unwrap().take().is_some();
+                    } else if CABLE_PEER.lock().unwrap().is_none() && last_look.is_none_or(|t| t.elapsed() >= CABLE_LOOK_EVERY) {
+                        last_look = Some(std::time::Instant::now());
+                        if let Some(fp) = find_cable_peer(&network).await {
+                            tracing::info!(peer = %short_hex(&fp), "the Mac on the cable");
+                            *CABLE_PEER.lock().unwrap() = Some(fp);
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        host.changed();
+                    }
+                    drop(host);
+                    tokio::time::sleep(CABLE_WATCH).await;
+                }
+            });
+        }
 
         let this_mac = ThisMac { name: system::device_name(), addresses: local_addresses(), port, device_id };
         Ok(Arc::new(Self {
@@ -1088,6 +1123,75 @@ pub(crate) fn cable_interface(ip: IpAddr) -> Option<String> {
         _ => false,
     })?;
     Some(bridge.name.clone())
+}
+
+/// How often this Mac checks for a cable to another Mac, for the app to show ...
+const CABLE_WATCH: std::time::Duration = std::time::Duration::from_secs(2);
+/// ... and, while it doesn't know which Mac is on the other end, looks again.
+const CABLE_LOOK_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long the Mac on the cable has to answer as itself.
+const CABLE_PEER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The Mac at the other end of this one's Thunderbolt cable, once known (see [`find_cable_peer`]).
+static CABLE_PEER: Mutex<Option<Fingerprint>> = Mutex::new(None);
+
+/// The Mac at the other end of this one's Thunderbolt cable, if known: which of the paired Macs
+/// the app marks as on the cable.
+pub(crate) fn cable_peer() -> Option<Fingerprint> {
+    *CABLE_PEER.lock().unwrap()
+}
+
+/// Which Mac is on this one's Thunderbolt cable: the devices that answer a ping on the bridge's
+/// broadcast address, each asked who it is with a QUIC handshake at Farscreen's port (its
+/// certificate says; closed right after, as the session shortcut checks a way). None if none
+/// answers as a Farscreen Mac.
+async fn find_cable_peer(network: &Network) -> Option<Fingerprint> {
+    let neighbours = tokio::task::spawn_blocking(cable_neighbours).await.ok()?;
+    for ip in neighbours {
+        let addr = std::net::SocketAddr::new(IpAddr::V4(ip), DEFAULT_PORT);
+        let Ok(connecting) = network.endpoint.connect(addr, "lankvm") else { continue };
+        let Ok(Ok(conn)) = tokio::time::timeout(CABLE_PEER_TIMEOUT, connecting).await else { continue };
+        let fp = transport::endpoint::peer_fingerprint(&conn);
+        conn.close(0u32.into(), b"checked the cable");
+        if fp.is_some() {
+            return fp;
+        }
+    }
+    None
+}
+
+/// The other devices on this Mac's Thunderbolt Bridges: what answers a ping to each bridge's
+/// broadcast address there (pinned to the bridge, as every link has 169.254.0.0/16). Blocks for
+/// a few seconds.
+fn cable_neighbours() -> Vec<std::net::Ipv4Addr> {
+    let interfaces = if_addrs::get_if_addrs().unwrap_or_default();
+    let own: Vec<IpAddr> = interfaces.iter().map(|i| i.ip()).collect();
+    let mut found = Vec::new();
+    for i in interfaces.iter().filter(|i| is_thunderbolt_bridge(&i.name)) {
+        let if_addrs::IfAddr::V4(a) = &i.addr else { continue };
+        let broadcast = a.broadcast.unwrap_or(std::net::Ipv4Addr::from(u32::from(a.ip) | !u32::from(a.netmask)));
+        let Ok(out) = std::process::Command::new("/sbin/ping")
+            .args(["-b", &i.name, "-c", "3", "-t", "3", &broadcast.to_string()])
+            .stderr(std::process::Stdio::null())
+            .output()
+        else {
+            continue;
+        };
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let Some(rest) = line.split(" bytes from ").nth(1) else { continue };
+            let Some(Ok(ip)) = rest.split(':').next().map(str::parse::<std::net::Ipv4Addr>) else { continue };
+            if !own.contains(&IpAddr::V4(ip)) && !found.contains(&ip) {
+                found.push(ip);
+            }
+        }
+    }
+    found
+}
+
+/// Whether another Mac is plugged into this one by a Thunderbolt cable: a Thunderbolt Bridge has
+/// an IPv4 address, which macOS gives it only while its link is up.
+pub(crate) fn cable_linked() -> bool {
+    if_addrs::get_if_addrs().unwrap_or_default().iter().any(|i| is_thunderbolt_bridge(&i.name) && matches!(i.addr, if_addrs::IfAddr::V4(_)))
 }
 
 /// Whether network interface `name` is a Thunderbolt Bridge (see [`on_cable`]).

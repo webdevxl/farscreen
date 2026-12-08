@@ -23,6 +23,10 @@ struct HostStatus: Decodable, Equatable {
     var internet = InternetStatus()
     /// The LanKVM Microphone driver is installed and loaded: viewers can share their microphones.
     var microphoneReady = false
+    /// Another Mac is plugged into this one by a Thunderbolt cable: sessions between them use it.
+    var cable = false
+    /// The Mac on the other end of that cable (its fingerprint), once known.
+    var cablePeer: String?
 
     /// Who controls this Mac right now, if anyone.
     var controller: Viewer? { viewers.first(where: \.controlling) }
@@ -30,7 +34,7 @@ struct HostStatus: Decodable, Equatable {
 
 extension HostStatus {
     private enum CodingKeys: String, CodingKey {
-        case viewers, pairing, screenCaptureAllowed, allowControl, controlPermission, virtualDisplays, internet, microphoneReady
+        case viewers, pairing, screenCaptureAllowed, allowControl, controlPermission, virtualDisplays, internet, microphoneReady, cable, cablePeer
     }
 
     /// Newer fields are optional: a status without them (or with one this app can't read) still
@@ -45,6 +49,8 @@ extension HostStatus {
         virtualDisplays = c.lenient([VirtualDisplay].self, .virtualDisplays) ?? []
         internet = c.lenient(InternetStatus.self, .internet) ?? InternetStatus()
         microphoneReady = c.lenient(Bool.self, .microphoneReady) ?? false
+        cable = c.lenient(Bool.self, .cable) ?? false
+        cablePeer = c.lenient(String.self, .cablePeer)
     }
 }
 
@@ -374,7 +380,7 @@ struct PairedDevice: Decodable, Identifiable, Equatable {
     func canConnect(_ type: ConnectionType) -> Bool {
         switch type {
         case .auto: localAddress != nil || reachable
-        case .local: localAddress != nil
+        case .local, .cable: localAddress != nil
         case .internet: reachable
         }
     }
@@ -403,10 +409,12 @@ extension PairedDevice {
 enum ConnectionType: String, CaseIterable, Identifiable {
     /// Every way at once; the local network wins when it answers too.
     case auto
-    /// Only at its address on the local network.
+    /// Only at its address on the local network, staying off a Thunderbolt cable.
     case local
     /// Only over the internet: its addresses there, its LanKVM server and the BitTorrent DHT.
     case internet
+    /// On the local network, then onto a Thunderbolt cable between the two Macs once it answers.
+    case cable
 
     var id: Self { self }
 
@@ -416,6 +424,7 @@ enum ConnectionType: String, CaseIterable, Identifiable {
         case .auto: "Auto"
         case .local: "Local"
         case .internet: "Internet"
+        case .cable: "Cable"
         }
     }
 }

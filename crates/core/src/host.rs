@@ -196,6 +196,11 @@ pub struct HostStatusView {
     /// Whether the LanKVM Microphone driver is installed and loaded here, so viewers can share
     /// their microphones with this Mac's apps.
     pub microphone_ready: bool,
+    /// Another Mac is plugged into this one by a Thunderbolt cable: sessions between them go over
+    /// it (see [`crate::cable_linked`]).
+    pub cable: bool,
+    /// The Mac on the other end of that cable (its fingerprint, hex), once known.
+    pub cable_peer: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -228,7 +233,7 @@ pub struct PairPromptView {
 }
 
 impl HostCtx {
-    fn changed(&self) {
+    pub(crate) fn changed(&self) {
         (self.events)(Event::HostChanged);
     }
 
@@ -274,6 +279,8 @@ impl HostCtx {
             virtual_displays,
             internet,
             microphone_ready,
+            cable: crate::cable_linked(),
+            cable_peer: crate::cable_peer().map(|fp| crate::hex(&fp)),
         }
     }
 

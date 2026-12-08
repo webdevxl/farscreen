@@ -35,6 +35,10 @@ struct ConnectView: View {
                 .padding(.vertical, 8)
             }
 
+            if core.host.cable {
+                CableNotice(peer: core.paired.hosts.first { $0.fingerprint == core.host.cablePeer }?.displayName)
+            }
+
             if !core.paired.hosts.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
                     SectionLabel(title: "Your Macs")
@@ -127,5 +131,35 @@ private struct TipCard: View {
         .padding(14)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color.lkAccent.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+}
+
+/// Another Mac is plugged into this one by a Thunderbolt cable: a session with it moves onto the
+/// cable by itself (the window's session control then says "Cable").
+private struct CableNotice: View {
+    /// The paired Mac on the other end, once known.
+    let peer: String?
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "cable.connector")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Color.lkAccent)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Cable connection available")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Color.lkText)
+                Text(peer.map { "“\($0)” is plugged into this Mac by a Thunderbolt cable. Sessions with it use the cable automatically." }
+                     ?? "A Mac is plugged into this one by a Thunderbolt cable. Sessions with it use the cable automatically.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(Color.lkSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Color.lkAccent.opacity(0.10)))
+        .accessibilityElement(children: .combine)
     }
 }

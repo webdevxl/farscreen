@@ -30,6 +30,9 @@ struct MacRow: View {
                     .accessibilityLabel("Rename")
                     .opacity(hovering || renaming ? 1 : 0)
                     .renamePopover(device: device, isPresented: $renaming)
+                    if core.host.cable && core.host.cablePeer == device.fingerprint {
+                        CableTag()
+                    }
                 }
                 MacAddresses(device: device)
             }
@@ -70,7 +73,7 @@ func connectHelp(_ device: PairedDevice, dht: Bool) -> String {
     let name = "“\(device.displayName)”"
     guard device.canConnect(device.connection) else {
         switch device.connection {
-        case .local:
+        case .local, .cable:
             return "This Mac doesn't know where \(name) is on the local network yet. Type its address in Connect once (This Mac in Farscreen on that Mac shows it)."
         case .internet:
             return "\(name) hasn't told this Mac how to reach it over the internet. Turn on internet access on it (This Mac in Farscreen), then connect to it once on the local network."
@@ -82,7 +85,9 @@ func connectHelp(_ device: PairedDevice, dht: Bool) -> String {
     case .auto:
         return "Connect to \(name) on the local network or over the internet, whichever answers (the local network when both do)"
     case .local:
-        return "Connect to \(name) on the local network, at \(device.localAddress.map(shownAddress) ?? "its address there")"
+        return "Connect to \(name) on the local network only (not over a cable), at \(device.localAddress.map(shownAddress) ?? "its address there")"
+    case .cable:
+        return "Connect to \(name) on the local network, then move onto the Thunderbolt cable between the two Macs once it answers there"
     case .internet:
         guard let address = device.internetAddress else {
             return dht ? "Connect to \(name) over the internet, through the Farscreen server or the BitTorrent DHT"
@@ -105,7 +110,7 @@ struct MacAddresses: View {
                     ? "Type its address in Connect once, on the same network: This Mac in Farscreen on that Mac shows it."
                     : "Where this Mac last reached it on the local network")
             line("Internet", device.internetAddress.map(shownAddress), unknown: device.reachable ? foundThrough : "Not set up",
-                 used: device.connection != .local)
+                 used: device.connection == .auto || device.connection == .internet)
                 .help(device.reachable
                     ? "Where it was reached over the internet, or said to reach it. \(findsIt)"
                     : "Turn on internet access on that Mac (This Mac in Farscreen), then connect to it once on the local network.")
@@ -137,7 +142,7 @@ struct MacAddresses: View {
     }
 }
 
-/// Auto, Local or Internet: how connecting to the Mac by name reaches it.
+/// Auto, Local, Internet or Cable: how connecting to the Mac by name reaches it.
 struct ConnectionPicker: View {
     @EnvironmentObject private var core: CoreModel
     let device: PairedDevice
@@ -152,7 +157,7 @@ struct ConnectionPicker: View {
         .labelsHidden()
         .controlSize(.small)
         .fixedSize()
-        .help("How to connect to “\(device.displayName)”. Auto: on the local network and over the internet at once, keeping the local network when both answer. Local: only on the local network. Internet: only over the internet, directly or through the Farscreen server.")
+        .help("How to connect to “\(device.displayName)”. Auto: on the local network and over the internet at once, keeping the local network when both answer. Local: only on the local network, never over a cable. Cable: on the local network, then over a Thunderbolt cable between the two Macs. Internet: only over the internet, directly or through the Farscreen server.")
     }
 }
 
@@ -163,6 +168,7 @@ extension ConnectionType {
         case .auto: "Automatically"
         case .local: "Local Network"
         case .internet: "Internet"
+        case .cable: "Thunderbolt Cable"
         }
     }
 }
@@ -220,5 +226,23 @@ struct RenameMacForm: View {
         let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
         core.setAlias(trimmed == device.name ? "" : trimmed, for: device)
         done()
+    }
+}
+
+/// This Mac is plugged into the one in the row by a Thunderbolt cable: a session with it uses it.
+struct CableTag: View {
+    var body: some View {
+        HStack(spacing: 3) {
+            Image(systemName: "cable.connector").font(.system(size: 9, weight: .semibold))
+            Text("Cable").font(.system(size: 10, weight: .semibold))
+        }
+        .foregroundStyle(Color.lkAccent)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(Capsule().fill(Color.lkAccent.opacity(0.15)))
+        .fixedSize()
+        .help("Plugged into this Mac by a Thunderbolt cable: sessions with it use the cable")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Connected by cable")
     }
 }

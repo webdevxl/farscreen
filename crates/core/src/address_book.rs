@@ -25,20 +25,24 @@ pub enum Via {
     /// the internet and its LanKVM server. The local network wins when it answers too.
     #[default]
     Auto,
-    /// Only at its address on the local network.
+    /// Only at its address on the local network, staying off a cable between the two Macs.
     Local,
     /// Only over the internet: at its addresses there and through its LanKVM server. A session
     /// through the server's relay stays on it, even when the Mac turns out to be on this network.
     Internet,
+    /// On the local network, then onto a cable between the two Macs (Thunderbolt Bridge) as soon
+    /// as the host answers there.
+    Cable,
 }
 
 impl Via {
-    /// "auto", "local" or "internet".
+    /// "auto", "local", "internet" or "cable".
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim() {
             "auto" => Some(Self::Auto),
             "local" => Some(Self::Local),
             "internet" => Some(Self::Internet),
+            "cable" => Some(Self::Cable),
             _ => None,
         }
     }
@@ -251,6 +255,7 @@ mod tests {
         assert_eq!(Via::parse("auto"), Some(Via::Auto));
         assert_eq!(Via::parse(" local"), Some(Via::Local));
         assert_eq!(Via::parse("internet"), Some(Via::Internet));
+        assert_eq!(Via::parse("cable"), Some(Via::Cable));
         assert_eq!(Via::parse("global"), None);
     }
 }
